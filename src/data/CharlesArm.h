@@ -5,7 +5,6 @@
 
 #include <raylib.h>
 
-#include <array>
 #include <vector>
 
 /*
@@ -55,7 +54,7 @@ public:
     static Color JointColor(int joint);
 
 private:
-    using Orientations = std::array<Quaternion, SegmentCount>;
+    using Orientations = std::vector<Quaternion>; // one per Segment
 
     void PreCompute(const GyroRecording& recording);
     void DrawArm(int shoulder, int elbow, int wrist, int hand) const;

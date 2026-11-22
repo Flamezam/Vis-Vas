@@ -3,6 +3,7 @@
 
 #include "data/CharlesArm.h"
 #include "data/CsvGyroLoader.h"
+#include "data/SensorView.h"
 #include "ui/OrbitCamera.h"
 #include "ui/Scene.h"
 #include "ui/SidePanel.h"
@@ -20,10 +21,12 @@ int main()
 {
     GyroRecording recording;
     std::unique_ptr<CharlesArm> arm;
+    std::unique_ptr<SensorView> sensorView;
     try
     {
         recording = LoadGyroCsv(std::filesystem::path("data.csv"));
         arm = std::make_unique<CharlesArm>(recording);
+        sensorView = std::make_unique<SensorView>(recording);
     }
     catch (const std::exception& error)
     {
@@ -54,27 +57,42 @@ int main()
     const std::string recordingDescription =
         "data.csv (" + std::to_string(recording.sensorIds.size()) + " sensors, " +
         std::to_string(recording.samples.size()) + " samples)";
-    SidePanel sidePanel(timeline, trails, camera, std::move(jointNames), recordingDescription);
+    ViewMode viewMode = ViewMode::Skeleton;
+    SidePanel sidePanel(timeline, viewMode, trails, camera, std::move(jointNames), recordingDescription);
 
     while (!WindowShouldClose())
     {
         timeline.Update(GetFrameTime());
         arm->SetTime(timeline.GetTime());
+        sensorView->SetTime(timeline.GetTime());
         camera.Update();
+
+        // The 3D view is centred in the free area right of the side panel and above the timeline.
+        const float viewLeft = SidePanel::Width;
+        const float viewRight = static_cast<float>(GetScreenWidth());
+        const float viewBottom = static_cast<float>(GetScreenHeight()) - TimelineUI::Height;
 
         BeginDrawing();
         ClearBackground(Theme::BackgroundBottom);
         Scene::DrawBackground();
 
         BeginMode3D(camera.Get());
-        Scene::CenterViewIn(SidePanel::Width, 0.0f, static_cast<float>(GetScreenWidth()),
-                            static_cast<float>(GetScreenHeight()) - TimelineUI::Height);
+        Scene::CenterViewIn(viewLeft, 0.0f, viewRight, viewBottom);
         Scene::DrawFloorGrid();
-        DrawTrails(arm->GetTrack(), timeline.GetTime(), trails, CharlesArm::JointColor);
-        arm->Render();
+        if (viewMode == ViewMode::Skeleton)
+        {
+            DrawTrails(arm->GetTrack(), timeline.GetTime(), trails, CharlesArm::JointColor);
+            arm->Render();
+        }
+        else
+        {
+            sensorView->Render();
+        }
         EndMode3D();
 
         rlImGuiBegin();
+        if (viewMode == ViewMode::Sensors)
+            sensorView->RenderLabels(camera.Get(), viewLeft, 0.0f, viewRight, viewBottom);
         sidePanel.Render();
         timelineUI.Render();
         rlImGuiEnd();

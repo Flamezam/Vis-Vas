@@ -1,6 +1,7 @@
 #include "CharlesArm.h"
 
 #include "DataPipeline.h"
+#include "GyroIntegration.h"
 #include "ui/Scene.h"
 #include "ui/Theme.h"
 
@@ -15,24 +16,48 @@
 
 namespace
 {
+// How a sensor is strapped on
+struct Mount
+{
+    Vector3 sideways;
+    Vector3 up;
+    Vector3 forward;
+};
+
+constexpr Vector3 X = {1.0f, 0.0f, 0.0f}, NegX = {-1.0f, 0.0f, 0.0f};
+constexpr Vector3 Y = {0.0f, 1.0f, 0.0f}, NegY = {0.0f, -1.0f, 0.0f};
+constexpr Vector3 Z = {0.0f, 0.0f, 1.0f}, NegZ = {0.0f, 0.0f, -1.0f};
+constexpr Mount Upright = {X, Y, Z};
+
 struct SensorBinding
 {
     const char* id;
     CharlesArm::Segment segment;
+    Mount mount;
 };
+
 
 constexpr SensorBinding SensorMap[] = {
-    {"0D", CharlesArm::LeftHandSegment}, {"1D", CharlesArm::LeftForearm},
-    {"2D", CharlesArm::LeftUpperArm},    {"3D", CharlesArm::Torso},
-    {"5D", CharlesArm::RightUpperArm},   {"6D", CharlesArm::RightForearm},
-    {"7D", CharlesArm::RightHandSegment},
+    {"0D", CharlesArm::LeftHandSegment, {NegY, Z, NegX}},
+    {"1D", CharlesArm::LeftForearm, {NegZ, NegY, NegX}},
+    {"2D", CharlesArm::LeftUpperArm, {Y, NegZ, NegX}},
+    {"3D", CharlesArm::Torso, Upright},
+    {"5D", CharlesArm::RightUpperArm, {NegZ, NegX, Y}},
+    {"6D", CharlesArm::RightForearm, {Y, NegZ, NegX}},
+    {"7D", CharlesArm::RightHandSegment, {NegY, Z, NegX}},
 };
 
-constexpr double GyroScale = 1000.0;       
-constexpr double GapSeconds = 1.0;         
-constexpr double RestAfterGapSeconds = 0.5; 
-constexpr double MaxSensorStep = 0.25;     
-constexpr float RelaxSeconds = 5.0f;       
+// Turns a sensor's own orientation into the orientation of the body part it is strapped to.
+Quaternion MountRotation(const Mount& mount)
+{
+    const Matrix sensorToBody = {mount.sideways.x, mount.sideways.y, mount.sideways.z, 0.0f,
+                                 mount.up.x,       mount.up.y,       mount.up.z,       0.0f,
+                                 mount.forward.x,  mount.forward.y,  mount.forward.z,  0.0f,
+                                 0.0f,             0.0f,             0.0f,             1.0f};
+    return QuaternionFromMatrix(sensorToBody);
+}
+
+constexpr double RestAfterGapSeconds = 0.5;
 
 // Body measurements in metres. The speaker faces +z, their left is +x.
 constexpr Vector3 PelvisPosition = {0.0f, 1.0f, 0.0f};
@@ -119,70 +144,29 @@ void CharlesArm::PreCompute(const GyroRecording& recording)
             throw std::runtime_error(std::string("CSV recording is missing required sensor ") + binding.id);
     }
 
-    Orientations orientations;
-    orientations.fill(QuaternionIdentity());
-    std::array<double, SegmentCount> lastSampleTime;
-    lastSampleTime.fill(-1.0);
+    Orientations mounts(SegmentCount, QuaternionIdentity());
+    for (const SensorBinding& binding : SensorMap)
+        mounts[binding.segment] = MountRotation(binding.mount);
 
-    double previousTime = samples.front().timestampMs / 1000.0;
-
-    size_t index = 0;
-    while (index < samples.size())
-    {
-        const double time = samples[index].timestampMs / 1000.0;
-
-        if (time - previousTime > GapSeconds)
-        {
-            // The vest stopped sending, so we don't know how the speaker moved in between.
-            // Go back to the rest pose shortly after the data stops and wait there until it continues.
-            orientations.fill(QuaternionIdentity());
-            lastSampleTime.fill(-1.0);
-
-            Frame rest;
-            rest.time = static_cast<float>(previousTime + RestAfterGapSeconds);
-            rest.joints.resize(JointCount);
-            BuildJoints(rest.joints, orientations);
-            m_track.Add(rest);
-        }
-        previousTime = time;
-
-        for (; index < samples.size() && samples[index].timestampMs / 1000.0 == time; ++index)
-        {
-            const GyroSample& sample = samples[index];
-            const int segment = SegmentForSensor(sample.sensorId);
-            if (segment < 0)
-                continue;
-
-            double& last = lastSampleTime[segment];
-            const double dt = last < 0.0 ? 0.0 : std::min(time - last, MaxSensorStep);
-            last = time;
-            if (dt <= 0.0)
-                continue;
-
-            Quaternion& orientation = orientations[segment];
-
-            // 1. Turn by (rotation speed * time).
-            const Vector3 omega = {static_cast<float>(sample.x / GyroScale * DEG2RAD),
-                                   static_cast<float>(sample.y / GyroScale * DEG2RAD),
-                                   static_cast<float>(sample.z / GyroScale * DEG2RAD)}; // radians per second
-            const float angle = Vector3Length(omega) * static_cast<float>(dt);
-            if (angle > 0.0f)
-            {
-                const Quaternion turn = QuaternionFromAxisAngle(Vector3Normalize(omega), angle);
-                orientation = QuaternionNormalize(QuaternionMultiply(orientation, turn));
-            }
-
-            // Drift control
-            const float relax = 1.0f - std::exp(-static_cast<float>(dt) / RelaxSeconds);
-            orientation = QuaternionSlerp(orientation, QuaternionIdentity(), relax);
-        }
+    const auto addFrame = [&](double time, const Orientations& sensorOrientations) {
+        // The gyro turns in its own axes; seen from the body that is mount * turn * mount^-1.
+        Orientations bodyOrientations(SegmentCount);
+        for (int segment = 0; segment < SegmentCount; ++segment)
+            bodyOrientations[segment] = QuaternionMultiply(
+                QuaternionMultiply(mounts[segment], sensorOrientations[segment]), QuaternionInvert(mounts[segment]));
 
         Frame frame;
         frame.time = static_cast<float>(time);
         frame.joints.resize(JointCount);
-        BuildJoints(frame.joints, orientations);
+        BuildJoints(frame.joints, bodyOrientations);
         m_track.Add(frame);
-    }
+    };
+
+    GyroIntegration::Run(
+        samples, SegmentCount, SegmentForSensor, [](int, const GyroSample&) {},
+        // Go back to the rest pose shortly after the data stops and wait there until it continues.
+        [&](double gapStart, const Orientations& rest) { addFrame(gapStart + RestAfterGapSeconds, rest); },
+        addFrame);
     m_track.SortByTime();
     m_current = m_track.Sample(0.0f);
 }

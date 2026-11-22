@@ -42,6 +42,13 @@ namespace Scene
         rlMatrixMode(RL_MODELVIEW);
     }
 
+    inline Vector2 WorldToScreen(Vector3 position, Camera camera, float left, float top, float right, float bottom)
+    {
+        const Vector2 screen = GetWorldToScreen(position, camera);
+        return { screen.x + ((left + right) - GetScreenWidth()) * 0.5f,
+                 screen.y + ((top + bottom) - GetScreenHeight()) * 0.5f };
+    }
+
     // Floor grid on y = 0 with brighter centre lines. Replaces raylib's DrawGrid (which has fixed colours).
     inline void DrawFloorGrid(int halfLines = 10, float spacing = 0.25f)
     {
