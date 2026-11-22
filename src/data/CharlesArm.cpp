@@ -2,6 +2,9 @@
 
 #include "DataPipeline.h"
 #include "ui/Scene.h"
+#include "ui/Theme.h"
+
+#include <raymath.h>
 
 #include <algorithm>
 #include <array>
@@ -15,18 +18,40 @@ namespace
 struct SensorBinding
 {
     const char* id;
-    CharlesArm::Joint joint;
+    CharlesArm::Segment segment;
 };
 
 constexpr SensorBinding SensorMap[] = {
-    {"0D", CharlesArm::LeftHand},     {"1D", CharlesArm::RightHand},
-    {"2D", CharlesArm::LeftWrist},    {"3D", CharlesArm::RightWrist},
-    {"4D", CharlesArm::LeftElbow},    {"5D", CharlesArm::RightElbow},
-    {"6D", CharlesArm::LeftShoulder}, {"7D", CharlesArm::RightShoulder},
+    {"0D", CharlesArm::LeftHandSegment}, {"1D", CharlesArm::LeftForearm},
+    {"2D", CharlesArm::LeftUpperArm},    {"3D", CharlesArm::Torso},
+    {"5D", CharlesArm::RightUpperArm},   {"6D", CharlesArm::RightForearm},
+    {"7D", CharlesArm::RightHandSegment},
 };
 
-constexpr double GyroScale = 262.0 * 1.5;
+constexpr double GyroScale = 1000.0;       
+constexpr double GapSeconds = 1.0;         
+constexpr double RestAfterGapSeconds = 0.5; 
+constexpr double MaxSensorStep = 0.25;     
+constexpr float RelaxSeconds = 5.0f;       
+
+// Body measurements in metres. The speaker faces +z, their left is +x.
+constexpr Vector3 PelvisPosition = {0.0f, 1.0f, 0.0f};
+constexpr float SpineLength = 0.45f;
+constexpr float ShoulderHalfWidth = 0.18f;
+constexpr float UpperArmLength = 0.30f;
+constexpr float ForearmLength = 0.26f;
+constexpr float HandLength = 0.10f;
+
+int SegmentForSensor(const std::string& id)
+{
+    for (const SensorBinding& binding : SensorMap)
+    {
+        if (id == binding.id)
+            return binding.segment;
+    }
+    return -1;
 }
+} // namespace
 
 CharlesArm::CharlesArm(const GyroRecording& recording)
 {
@@ -43,9 +68,20 @@ void CharlesArm::Render()
     if (m_current.joints.size() < JointCount)
         return;
 
+    const std::vector<Vector3>& joints = m_current.joints;
+
+    const Vector3 spineUp = Vector3Normalize(Vector3Subtract(joints[Chest], joints[Pelvis]));
+    const Vector3 head = Vector3Add(joints[Chest], Vector3Scale(spineUp, 0.2f));
+    Scene::DrawBoneShadow(joints[Pelvis], joints[Chest]);
+    Scene::DrawBoneShadow(joints[LeftShoulder], joints[RightShoulder]);
+    Scene::DrawBone(joints[Pelvis], joints[Chest]);
+    Scene::DrawBone(joints[LeftShoulder], joints[RightShoulder]);
+    Scene::DrawJoint(head, Theme::Bone, 0.09f);
+    Scene::DrawJoint(joints[Chest], JointColor(Chest));
+    Scene::DrawJoint(joints[Pelvis], JointColor(Pelvis));
+
     DrawArm(LeftShoulder, LeftElbow, LeftWrist, LeftHand);
     DrawArm(RightShoulder, RightElbow, RightWrist, RightHand);
-    Scene::DrawBone(m_current.joints[LeftShoulder], m_current.joints[RightShoulder]);
 }
 
 float CharlesArm::GetDuration() const
@@ -57,7 +93,8 @@ const char* CharlesArm::JointName(int joint)
 {
     static constexpr const char* names[JointCount] = {
         "Left hand", "Right hand", "Left wrist", "Right wrist",
-        "Left elbow", "Right elbow", "Left shoulder", "Right shoulder"
+        "Left elbow", "Right elbow", "Left shoulder", "Right shoulder",
+        "Chest", "Pelvis"
     };
     return names[joint];
 }
@@ -65,7 +102,7 @@ const char* CharlesArm::JointName(int joint)
 Color CharlesArm::JointColor(int joint)
 {
     static constexpr Color colors[JointCount] = {
-        BLUE, BLUE, GREEN, GREEN, RED, RED, ORANGE, ORANGE
+        BLUE, BLUE, GREEN, GREEN, RED, RED, ORANGE, ORANGE, GRAY, GRAY
     };
     return colors[joint];
 }
@@ -76,114 +113,100 @@ void CharlesArm::PreCompute(const GyroRecording& recording)
     pipeline.Apply();
     const std::vector<GyroSample>& samples = pipeline.GetData();
 
-    std::array<std::vector<const GyroSample*>, JointCount> samplesByJoint;
-    for (const GyroSample& sample : samples)
-    {
-        for (const SensorBinding& binding : SensorMap)
-        {
-            if (sample.sensorId == binding.id)
-            {
-                samplesByJoint[binding.joint].push_back(&sample);
-                break;
-            }
-        }
-    }
-
     for (const SensorBinding& binding : SensorMap)
     {
-        if (samplesByJoint[binding.joint].empty())
+        if (std::find(recording.sensorIds.begin(), recording.sensorIds.end(), binding.id) == recording.sensorIds.end())
             throw std::runtime_error(std::string("CSV recording is missing required sensor ") + binding.id);
     }
 
-    std::array<std::vector<Angles>, JointCount> anglesByJoint;
-    for (int joint = 0; joint < JointCount; ++joint)
-    {
-        const auto& jointSamples = samplesByJoint[joint];
-        auto& jointAngles = anglesByJoint[joint];
-        jointAngles.reserve(jointSamples.size());
+    Orientations orientations;
+    orientations.fill(QuaternionIdentity());
+    std::array<double, SegmentCount> lastSampleTime;
+    lastSampleTime.fill(-1.0);
 
-        Angles current;
-        for (size_t sampleIndex = 0; sampleIndex < jointSamples.size(); ++sampleIndex)
+    double previousTime = samples.front().timestampMs / 1000.0;
+
+    size_t index = 0;
+    while (index < samples.size())
+    {
+        const double time = samples[index].timestampMs / 1000.0;
+
+        if (time - previousTime > GapSeconds)
         {
-            if (sampleIndex > 0)
+            // The vest stopped sending, so we don't know how the speaker moved in between.
+            // Go back to the rest pose shortly after the data stops and wait there until it continues.
+            orientations.fill(QuaternionIdentity());
+            lastSampleTime.fill(-1.0);
+
+            Frame rest;
+            rest.time = static_cast<float>(previousTime + RestAfterGapSeconds);
+            rest.joints.resize(JointCount);
+            BuildJoints(rest.joints, orientations);
+            m_track.Add(rest);
+        }
+        previousTime = time;
+
+        for (; index < samples.size() && samples[index].timestampMs / 1000.0 == time; ++index)
+        {
+            const GyroSample& sample = samples[index];
+            const int segment = SegmentForSensor(sample.sensorId);
+            if (segment < 0)
+                continue;
+
+            double& last = lastSampleTime[segment];
+            const double dt = last < 0.0 ? 0.0 : std::min(time - last, MaxSensorStep);
+            last = time;
+            if (dt <= 0.0)
+                continue;
+
+            Quaternion& orientation = orientations[segment];
+
+            // 1. Turn by (rotation speed * time).
+            const Vector3 omega = {static_cast<float>(sample.x / GyroScale * DEG2RAD),
+                                   static_cast<float>(sample.y / GyroScale * DEG2RAD),
+                                   static_cast<float>(sample.z / GyroScale * DEG2RAD)}; // radians per second
+            const float angle = Vector3Length(omega) * static_cast<float>(dt);
+            if (angle > 0.0f)
             {
-                const double dt = static_cast<double>(
-                    jointSamples[sampleIndex]->timestampMs - jointSamples[sampleIndex - 1]->timestampMs) / 1000.0;
-                const GyroSample& gyro = *jointSamples[sampleIndex - 1];
-                current.x = std::clamp(current.x + static_cast<float>(gyro.x / GyroScale * dt), -20.0f, 120.0f);
-                current.y = std::clamp(current.y + static_cast<float>(gyro.y / GyroScale * dt), -120.0f, 120.0f);
-                current.z = std::clamp(current.z + static_cast<float>(gyro.z / GyroScale * dt), -80.0f, 80.0f);
+                const Quaternion turn = QuaternionFromAxisAngle(Vector3Normalize(omega), angle);
+                orientation = QuaternionNormalize(QuaternionMultiply(orientation, turn));
             }
-            jointAngles.push_back(current);
+
+            // Drift control
+            const float relax = 1.0f - std::exp(-static_cast<float>(dt) / RelaxSeconds);
+            orientation = QuaternionSlerp(orientation, QuaternionIdentity(), relax);
         }
-    }
 
-    std::vector<std::uint64_t> timestamps;
-    timestamps.reserve(samples.size());
-    for (const GyroSample& sample : samples)
-    {
-        if (timestamps.empty() || timestamps.back() != sample.timestampMs)
-            timestamps.push_back(sample.timestampMs);
-    }
-
-    for (const std::uint64_t timestamp : timestamps)
-    {
         Frame frame;
-        frame.time = static_cast<float>(timestamp) / 1000.0f;
+        frame.time = static_cast<float>(time);
         frame.joints.resize(JointCount);
-
-        std::array<Angles, JointCount> anglesAtTime;
-        for (int joint = 0; joint < JointCount; ++joint)
-        {
-            const auto& jointSamples = samplesByJoint[joint];
-            const auto& jointAngles = anglesByJoint[joint];
-            const auto sample = std::upper_bound(
-                jointSamples.begin(), jointSamples.end(), timestamp,
-                [](std::uint64_t value, const GyroSample* sample) {
-                    return value < sample->timestampMs;
-                });
-            if (sample != jointSamples.begin())
-                anglesAtTime[joint] = jointAngles[static_cast<size_t>(sample - jointSamples.begin() - 1)];
-        }
-
-        BuildJoints(frame.joints, anglesAtTime);
+        BuildJoints(frame.joints, orientations);
         m_track.Add(frame);
     }
     m_track.SortByTime();
+    m_current = m_track.Sample(0.0f);
 }
 
-void CharlesArm::BuildJoints(std::vector<Vector3>& joints, const std::array<Angles, JointCount>& angles)
+void CharlesArm::BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations)
 {
-    constexpr float upperArmLength = 0.30f;
-    constexpr float forearmLength = 0.25f;
-    constexpr float handLength = 0.10f;
-
-    const auto buildSide = [&](int shoulder, int elbow, int wrist, int hand, float restZ) {
-        const float shoulderElevation = angles[shoulder].x * DEG2RAD;
-        const float shoulderLateral = angles[shoulder].z * DEG2RAD;
-        joints[shoulder] = {angles[shoulder].z * 0.01f, 1.5f + angles[shoulder].x * 0.01f, restZ};
-        joints[elbow] = {
-            joints[shoulder].x + upperArmLength * std::sin(shoulderElevation),
-            joints[shoulder].y - upperArmLength * std::cos(shoulderElevation),
-            joints[shoulder].z + upperArmLength * std::sin(shoulderLateral)};
-
-        const float elbowElevation = (angles[shoulder].x + angles[elbow].x) * DEG2RAD;
-        const float elbowLateral = (angles[shoulder].z + angles[elbow].z) * DEG2RAD;
-        joints[wrist] = {
-            joints[elbow].x + forearmLength * std::sin(elbowElevation),
-            joints[elbow].y - forearmLength * std::cos(elbowElevation),
-            joints[elbow].z + forearmLength * std::sin(elbowLateral)};
-
-        const float wristElevation =
-            (angles[shoulder].x + angles[elbow].x + angles[wrist].x) * DEG2RAD;
-        joints[hand] = {
-            joints[wrist].x + handLength * std::sin(wristElevation),
-            joints[wrist].y - handLength * std::cos(wristElevation),
-            joints[wrist].z};
+    const auto place = [&](Vector3 from, int segment, Vector3 restDirection, float length) {
+        const Vector3 direction = Vector3RotateByQuaternion(Vector3Normalize(restDirection), orientations[segment]);
+        return Vector3Add(from, Vector3Scale(direction, length));
     };
 
-    buildSide(LeftShoulder, LeftElbow, LeftWrist, LeftHand, -0.20f);
-    buildSide(RightShoulder, RightElbow, RightWrist, RightHand, 0.20f);
+    joints[Pelvis] = PelvisPosition;
+    joints[Chest] = place(joints[Pelvis], Torso, {0.0f, 1.0f, 0.0f}, SpineLength);
+    joints[LeftShoulder] = place(joints[Chest], Torso, {1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
+    joints[RightShoulder] = place(joints[Chest], Torso, {-1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
+
+    // Arms hang down at rest, slightly away from the body.
+    joints[LeftElbow] = place(joints[LeftShoulder], LeftUpperArm, {0.15f, -1.0f, 0.0f}, UpperArmLength);
+    joints[LeftWrist] = place(joints[LeftElbow], LeftForearm, {0.05f, -1.0f, 0.0f}, ForearmLength);
+    joints[LeftHand] = place(joints[LeftWrist], LeftHandSegment, {0.0f, -1.0f, 0.0f}, HandLength);
+
+    joints[RightElbow] = place(joints[RightShoulder], RightUpperArm, {-0.15f, -1.0f, 0.0f}, UpperArmLength);
+    joints[RightWrist] = place(joints[RightElbow], RightForearm, {-0.05f, -1.0f, 0.0f}, ForearmLength);
+    joints[RightHand] = place(joints[RightWrist], RightHandSegment, {0.0f, -1.0f, 0.0f}, HandLength);
 }
 
 void CharlesArm::DrawArm(int shoulder, int elbow, int wrist, int hand) const

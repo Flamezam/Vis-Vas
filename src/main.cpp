@@ -41,9 +41,11 @@ int main()
     rlImGuiSetup(true);
     Theme::ApplyImGuiStyle();
 
-    OrbitCamera camera({0.2f, 0.7f, 0.0f}, 2.8f, 35.0f, 25.0f);
+    OrbitCamera camera({0.0f, 1.0f, 0.0f}, 2.8f, 35.0f, 25.0f);
     TrailSettings trails;
-    trails.showJoint = {false, false, true, false, true, false, false, false};
+    trails.showJoint.assign(CharlesArm::JointCount, false);
+    trails.showJoint[CharlesArm::LeftHand] = true;
+    trails.showJoint[CharlesArm::RightHand] = true;
 
     std::vector<std::string> jointNames;
     for (int joint = 0; joint < CharlesArm::JointCount; ++joint)

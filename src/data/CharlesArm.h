@@ -8,6 +8,10 @@
 #include <array>
 #include <vector>
 
+/*
+   0D hand - 1D forearm - 2D upper arm - 3D/4D torso - 5D upper arm - 6D forearm - 7D hand
+   '-------------- left arm ----------'               '------------- right arm -------------'
+*/
 class CharlesArm : public TimedObject
 {
 public:
@@ -21,7 +25,22 @@ public:
         RightElbow,
         LeftShoulder,
         RightShoulder,
+        Chest,
+        Pelvis,
         JointCount
+    };
+
+    // Body parts that carry a sensor. Each one turns with its own sensor.
+    enum Segment
+    {
+        Torso,
+        LeftUpperArm,
+        LeftForearm,
+        LeftHandSegment,
+        RightUpperArm,
+        RightForearm,
+        RightHandSegment,
+        SegmentCount
     };
 
     explicit CharlesArm(const GyroRecording& recording);
@@ -36,16 +55,11 @@ public:
     static Color JointColor(int joint);
 
 private:
-    struct Angles
-    {
-        float x = 0.0f;
-        float y = 0.0f;
-        float z = 0.0f;
-    };
+    using Orientations = std::array<Quaternion, SegmentCount>;
 
     void PreCompute(const GyroRecording& recording);
     void DrawArm(int shoulder, int elbow, int wrist, int hand) const;
-    static void BuildJoints(std::vector<Vector3>& joints, const std::array<Angles, JointCount>& angles);
+    static void BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations);
 
     FrameTrack m_track;
     Frame m_current;
