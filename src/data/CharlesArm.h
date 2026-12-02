@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CsvGyroLoader.h"
+#include "MotionSettings.h"
 #include "Playback.h"
 
 #include <raylib.h>
@@ -42,7 +43,7 @@ public:
         SegmentCount
     };
 
-    explicit CharlesArm(const GyroRecording& recording);
+    CharlesArm(const GyroRecording& recording, const MotionSettings& settings);
 
     void SetTime(float time) override;
     void Render() override;
@@ -56,9 +57,9 @@ public:
 private:
     using Orientations = std::vector<Quaternion>; // one per Segment
 
-    void PreCompute(const GyroRecording& recording);
+    void PreCompute(const GyroRecording& recording, const MotionSettings& settings);
     void DrawArm(int shoulder, int elbow, int wrist, int hand) const;
-    static void BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations);
+    static void BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations, bool jointLimits);
 
     FrameTrack m_track;
     Frame m_current;

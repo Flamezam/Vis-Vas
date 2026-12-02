@@ -8,7 +8,6 @@
 #include <raymath.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -38,13 +37,13 @@ struct SensorBinding
 
 
 constexpr SensorBinding SensorMap[] = {
-    {"0D", CharlesArm::LeftHandSegment, {NegY, Z, NegX}},
+    {"0D", CharlesArm::LeftHandSegment, {NegZ, NegY, NegX}},
     {"1D", CharlesArm::LeftForearm, {NegZ, NegY, NegX}},
-    {"2D", CharlesArm::LeftUpperArm, {Y, NegZ, NegX}},
+    {"2D", CharlesArm::LeftUpperArm, Upright},
     {"3D", CharlesArm::Torso, Upright},
-    {"5D", CharlesArm::RightUpperArm, {NegZ, NegX, Y}},
-    {"6D", CharlesArm::RightForearm, {Y, NegZ, NegX}},
-    {"7D", CharlesArm::RightHandSegment, {NegY, Z, NegX}},
+    {"5D", CharlesArm::RightUpperArm, {NegX, NegY, Z}},
+    {"6D", CharlesArm::RightForearm, {NegX, Y, NegZ}},
+    {"7D", CharlesArm::RightHandSegment, {NegX, NegZ, NegY}},
 };
 
 // Turns a sensor's own orientation into the orientation of the body part it is strapped to.
@@ -59,13 +58,65 @@ Quaternion MountRotation(const Mount& mount)
 
 constexpr double RestAfterGapSeconds = 0.5;
 
-// Body measurements in metres. The speaker faces +z, their left is +x.
+// Body measurements in metres. 
 constexpr Vector3 PelvisPosition = {0.0f, 1.0f, 0.0f};
 constexpr float SpineLength = 0.45f;
 constexpr float ShoulderHalfWidth = 0.18f;
 constexpr float UpperArmLength = 0.30f;
 constexpr float ForearmLength = 0.26f;
-constexpr float HandLength = 0.10f;
+constexpr float HandLength = 0.08f; // wrist to knuckles
+
+// Joint limits in degrees. Gyro-only data drifts, so without them the arm can end up in poses
+// no human can make.
+constexpr float ElbowMaxBend = 145.0f;
+constexpr float WristMaxFlex = 80.0f;      // towards the palm
+constexpr float WristMaxExtend = 70.0f;    // towards the back of the hand
+constexpr float WristMaxThumbSide = 25.0f;
+constexpr float WristMaxPinkySide = 35.0f;
+constexpr float TorsoMaxLean = 15.0f;      // forwards, backwards or sideways, for someone standing and talking
+constexpr float TorsoMaxTwist = 45.0f;     // turning around the spine
+
+// v without its part along axis, as a unit vector.
+Vector3 Flatten(Vector3 v, Vector3 axis)
+{
+    return Vector3Normalize(Vector3Subtract(v, Vector3Scale(axis, Vector3DotProduct(v, axis))));
+}
+
+// Angle of v away from the main direction, measured towards side.
+float AngleTowards(Vector3 v, Vector3 main, Vector3 side)
+{
+    return std::atan2(Vector3DotProduct(v, side), Vector3DotProduct(v, main)) * RAD2DEG;
+}
+
+// Keeps the torso of a standing speaker upright.
+Quaternion LimitTorso(Quaternion turn)
+{
+    Quaternion twist = {0.0f, turn.y, 0.0f, turn.w};
+    if (std::sqrt(twist.y * twist.y + twist.w * twist.w) < 1e-6f)
+        twist = QuaternionIdentity(); 
+    twist = QuaternionNormalize(twist);
+    const Quaternion lean = QuaternionMultiply(turn, QuaternionInvert(twist));
+
+    float twistAngle = 2.0f * std::atan2(twist.y, twist.w);
+    if (twistAngle > PI)
+        twistAngle -= 2.0f * PI;
+    if (twistAngle < -PI)
+        twistAngle += 2.0f * PI;
+    twistAngle = std::clamp(twistAngle, -TorsoMaxTwist * DEG2RAD, TorsoMaxTwist * DEG2RAD);
+
+    Vector3 leanAxis = {1.0f, 0.0f, 0.0f};
+    float leanAngle = 0.0f;
+    QuaternionToAxisAngle(lean, &leanAxis, &leanAngle);
+    if (leanAngle > PI)
+    {
+        leanAngle = 2.0f * PI - leanAngle;
+        leanAxis = Vector3Negate(leanAxis);
+    }
+    leanAngle = std::min(leanAngle, TorsoMaxLean * DEG2RAD);
+
+    return QuaternionMultiply(QuaternionFromAxisAngle(leanAxis, leanAngle),
+                              QuaternionFromAxisAngle({0.0f, 1.0f, 0.0f}, twistAngle));
+}
 
 int SegmentForSensor(const std::string& id)
 {
@@ -76,11 +127,11 @@ int SegmentForSensor(const std::string& id)
     }
     return -1;
 }
-} // namespace
+}
 
-CharlesArm::CharlesArm(const GyroRecording& recording)
+CharlesArm::CharlesArm(const GyroRecording& recording, const MotionSettings& settings)
 {
-    PreCompute(recording);
+    PreCompute(recording, settings);
 }
 
 void CharlesArm::SetTime(float time)
@@ -102,6 +153,17 @@ void CharlesArm::Render()
     Scene::DrawBone(joints[Pelvis], joints[Chest]);
     Scene::DrawBone(joints[LeftShoulder], joints[RightShoulder]);
     Scene::DrawJoint(head, Theme::Bone, 0.09f);
+
+    // Simple face (two eyes and a nose) on the front of the head. 
+    const Vector3 toLeft = Vector3Normalize(Vector3Subtract(joints[LeftShoulder], joints[RightShoulder]));
+    const Vector3 forward = Vector3CrossProduct(toLeft, spineUp);
+    const auto onFace = [&](float sideways, float up, float out) {
+        return Vector3Add(head, Vector3Add(Vector3Scale(toLeft, sideways),
+                                           Vector3Add(Vector3Scale(spineUp, up), Vector3Scale(forward, out))));
+    };
+    Scene::DrawJoint(onFace(0.032f, 0.02f, 0.078f), Theme::BackgroundBottom, 0.013f);
+    Scene::DrawJoint(onFace(-0.032f, 0.02f, 0.078f), Theme::BackgroundBottom, 0.013f);
+    Scene::DrawJoint(onFace(0.0f, -0.015f, 0.088f), Theme::GridAxis, 0.012f);
     Scene::DrawJoint(joints[Chest], JointColor(Chest));
     Scene::DrawJoint(joints[Pelvis], JointColor(Pelvis));
 
@@ -132,7 +194,7 @@ Color CharlesArm::JointColor(int joint)
     return colors[joint];
 }
 
-void CharlesArm::PreCompute(const GyroRecording& recording)
+void CharlesArm::PreCompute(const GyroRecording& recording, const MotionSettings& settings)
 {
     DataPipeline<GyroSample> pipeline(recording.samples);
     pipeline.Apply();
@@ -149,7 +211,7 @@ void CharlesArm::PreCompute(const GyroRecording& recording)
         mounts[binding.segment] = MountRotation(binding.mount);
 
     const auto addFrame = [&](double time, const Orientations& sensorOrientations) {
-        // The gyro turns in its own axes; seen from the body that is mount * turn * mount^-1.
+        // The gyro turns in its own axes;  seen from the body that is mount * turn * mount^-1.
         Orientations bodyOrientations(SegmentCount);
         for (int segment = 0; segment < SegmentCount; ++segment)
             bodyOrientations[segment] = QuaternionMultiply(
@@ -158,12 +220,12 @@ void CharlesArm::PreCompute(const GyroRecording& recording)
         Frame frame;
         frame.time = static_cast<float>(time);
         frame.joints.resize(JointCount);
-        BuildJoints(frame.joints, bodyOrientations);
+        BuildJoints(frame.joints, bodyOrientations, settings.jointLimits);
         m_track.Add(frame);
     };
 
     GyroIntegration::Run(
-        samples, SegmentCount, SegmentForSensor, [](int, const GyroSample&) {},
+        samples, settings, SegmentCount, SegmentForSensor,
         // Go back to the rest pose shortly after the data stops and wait there until it continues.
         [&](double gapStart, const Orientations& rest) { addFrame(gapStart + RestAfterGapSeconds, rest); },
         addFrame);
@@ -171,26 +233,57 @@ void CharlesArm::PreCompute(const GyroRecording& recording)
     m_current = m_track.Sample(0.0f);
 }
 
-void CharlesArm::BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations)
+void CharlesArm::BuildJoints(std::vector<Vector3>& joints, const Orientations& orientations, bool jointLimits)
 {
-    const auto place = [&](Vector3 from, int segment, Vector3 restDirection, float length) {
-        const Vector3 direction = Vector3RotateByQuaternion(Vector3Normalize(restDirection), orientations[segment]);
-        return Vector3Add(from, Vector3Scale(direction, length));
+    const Quaternion torsoTurn = jointLimits ? LimitTorso(orientations[Torso]) : orientations[Torso];
+    const auto placeOnTorso = [&](Vector3 from, Vector3 restDirection, float length) {
+        return Vector3Add(from, Vector3Scale(Vector3RotateByQuaternion(restDirection, torsoTurn), length));
     };
 
     joints[Pelvis] = PelvisPosition;
-    joints[Chest] = place(joints[Pelvis], Torso, {0.0f, 1.0f, 0.0f}, SpineLength);
-    joints[LeftShoulder] = place(joints[Chest], Torso, {1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
-    joints[RightShoulder] = place(joints[Chest], Torso, {-1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
+    joints[Chest] = placeOnTorso(joints[Pelvis], {0.0f, 1.0f, 0.0f}, SpineLength);
+    joints[LeftShoulder] = placeOnTorso(joints[Chest], {1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
+    joints[RightShoulder] = placeOnTorso(joints[Chest], {-1.0f, 0.0f, 0.0f}, ShoulderHalfWidth);
 
-    // Arms hang down at rest, slightly away from the body.
-    joints[LeftElbow] = place(joints[LeftShoulder], LeftUpperArm, {0.15f, -1.0f, 0.0f}, UpperArmLength);
-    joints[LeftWrist] = place(joints[LeftElbow], LeftForearm, {0.05f, -1.0f, 0.0f}, ForearmLength);
-    joints[LeftHand] = place(joints[LeftWrist], LeftHandSegment, {0.0f, -1.0f, 0.0f}, HandLength);
+    const auto buildArm = [&](float side, int shoulder, int elbow, int wrist, int hand, int upperArm, int forearm,
+                              int handSegment) {
+        // Shoulder: a ball joint, the upper arm goes where its sensor says.
+        const Quaternion& upperTurn = orientations[upperArm];
+        const Vector3 upper = Vector3RotateByQuaternion(Vector3Normalize({0.15f * side, -1.0f, 0.0f}), upperTurn);
+        joints[elbow] = Vector3Add(joints[shoulder], Vector3Scale(upper, UpperArmLength));
 
-    joints[RightElbow] = place(joints[RightShoulder], RightUpperArm, {-0.15f, -1.0f, 0.0f}, UpperArmLength);
-    joints[RightWrist] = place(joints[RightElbow], RightForearm, {-0.05f, -1.0f, 0.0f}, ForearmLength);
-    joints[RightHand] = place(joints[RightWrist], RightHandSegment, {0.0f, -1.0f, 0.0f}, HandLength);
+        // Elbow: a hinge fixed to the upper arm (its own sideways axis), so it follows the upper arm's twist.
+        // The forearm sensor only decides how far it bends
+        const Vector3 hinge = Flatten(Vector3RotateByQuaternion({1.0f, 0.0f, 0.0f}, upperTurn), upper);
+        const Vector3 front = Vector3CrossProduct(upper, hinge);
+        const Vector3 rawFore = Vector3RotateByQuaternion(Vector3Normalize({0.05f * side, -1.0f, 0.0f}), orientations[forearm]);
+        const Vector3 rawHand = Vector3RotateByQuaternion({0.0f, -1.0f, 0.0f}, orientations[handSegment]);
+        if (!jointLimits)
+        {
+            // Every bone exactly where its own sensor says, impossible poses included.
+            joints[wrist] = Vector3Add(joints[elbow], Vector3Scale(rawFore, ForearmLength));
+            joints[hand] = Vector3Add(joints[wrist], Vector3Scale(rawHand, HandLength));
+            return;
+        }
+
+        const float bend = std::clamp(AngleTowards(rawFore, upper, front), 0.0f, ElbowMaxBend) * DEG2RAD;
+        const Vector3 fore = Vector3Add(Vector3Scale(upper, std::cos(bend)), Vector3Scale(front, std::sin(bend)));
+        joints[wrist] = Vector3Add(joints[elbow], Vector3Scale(fore, ForearmLength));
+
+        // Wrist: turn the forearm sensor's frame onto the corrected forearm, then limit how far the hand bends
+        // towards the palm / back of the hand and towards the thumb / little finger.
+        const Quaternion foreTurn = QuaternionMultiply(QuaternionFromVector3ToVector3(rawFore, fore), orientations[forearm]);
+        const Vector3 palm = Flatten(Vector3RotateByQuaternion({-side, 0.0f, 0.0f}, foreTurn), fore);
+        const Vector3 thumb = Vector3Scale(Vector3CrossProduct(palm, fore), side);
+        const float flex = std::clamp(AngleTowards(rawHand, fore, palm), -WristMaxExtend, WristMaxFlex) * DEG2RAD;
+        const float sideways = std::clamp(AngleTowards(rawHand, fore, thumb), -WristMaxPinkySide, WristMaxThumbSide) * DEG2RAD;
+        const Vector3 handDirection = Vector3Normalize(
+            Vector3Add(fore, Vector3Add(Vector3Scale(palm, std::tan(flex)), Vector3Scale(thumb, std::tan(sideways)))));
+        joints[hand] = Vector3Add(joints[wrist], Vector3Scale(handDirection, HandLength));
+    };
+
+    buildArm(1.0f, LeftShoulder, LeftElbow, LeftWrist, LeftHand, LeftUpperArm, LeftForearm, LeftHandSegment);
+    buildArm(-1.0f, RightShoulder, RightElbow, RightWrist, RightHand, RightUpperArm, RightForearm, RightHandSegment);
 }
 
 void CharlesArm::DrawArm(int shoulder, int elbow, int wrist, int hand) const
@@ -209,9 +302,9 @@ void CharlesArm::DrawArm(int shoulder, int elbow, int wrist, int hand) const
     Scene::DrawJointShadow(handPosition);
     Scene::DrawBone(shoulderPosition, elbowPosition);
     Scene::DrawBone(elbowPosition, wristPosition);
-    Scene::DrawBone(wristPosition, handPosition);
+    Scene::DrawBone(wristPosition, handPosition, 0.011f); 
     Scene::DrawJoint(shoulderPosition, JointColor(shoulder));
     Scene::DrawJoint(elbowPosition, JointColor(elbow));
-    Scene::DrawJoint(wristPosition, JointColor(wrist));
-    Scene::DrawJoint(handPosition, JointColor(hand));
+    Scene::DrawJoint(wristPosition, JointColor(wrist), 0.025f);
+    Scene::DrawJoint(handPosition, JointColor(hand), 0.018f);
 }

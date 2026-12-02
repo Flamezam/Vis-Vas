@@ -16,26 +16,19 @@
 /*
 Left panel of the window.
  Recording - what is loaded (later: "Load file" button)
- View      - skeleton (guessed body) or raw sensors (no guesses)
  Trails    - turn movement trails on/off, length, which joints
  Camera    - view preset buttons + list of mouse/keyboard controls
 */
-
-enum class ViewMode
-{
-    Skeleton,
-    Sensors
-};
 
 class SidePanel
 {
 public:
     static constexpr float Width = 300.0f; // pixels
 
-    SidePanel(const Timeline& timeline, ViewMode& viewMode, TrailSettings& trails, OrbitCamera& camera,
+    SidePanel(const Timeline& timeline, TrailSettings& trails, OrbitCamera& camera,
               std::vector<std::string> jointNames, std::string recordingDescription)
-        : m_timeline(timeline), m_viewMode(viewMode), m_trails(trails), m_camera(camera),
-          m_jointNames(std::move(jointNames)), m_recordingDescription(std::move(recordingDescription))
+        : m_timeline(timeline), m_trails(trails), m_camera(camera), m_jointNames(std::move(jointNames)),
+          m_recordingDescription(std::move(recordingDescription))
     {
     }
 
@@ -51,7 +44,6 @@ public:
         ImGui::Begin("Side Panel", nullptr, flags);
 
         RenderRecording();
-        RenderView();
         RenderTrails();
         RenderCamera();
 
@@ -69,30 +61,11 @@ private:
         ImGui::Spacing();
     }
 
-    void RenderView()
-    {
-        if (!ImGui::CollapsingHeader("View", ImGuiTreeNodeFlags_DefaultOpen))
-            return;
-
-        int mode = static_cast<int>(m_viewMode);
-        ImGui::RadioButton("Skeleton", &mode, static_cast<int>(ViewMode::Skeleton));
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Sensors", &mode, static_cast<int>(ViewMode::Sensors)))
-            m_camera.SetView(0.0f, 10.0f); // the sensors stand in a row, so look at it from the front
-        m_viewMode = static_cast<ViewMode>(mode);
-
-        if (m_viewMode == ViewMode::Sensors)
-            ImGui::TextWrapped("One box per sensor, turning as its gyro says. Axes: red x, green y, blue z.");
-        ImGui::Spacing();
-    }
-
     void RenderTrails()
     {
         if (!ImGui::CollapsingHeader("Trails", ImGuiTreeNodeFlags_DefaultOpen))
             return;
 
-        // Trails follow skeleton joints, so they only exist in the skeleton view.
-        ImGui::BeginDisabled(m_viewMode != ViewMode::Skeleton);
         ImGui::Checkbox("Show trails", &m_trails.enabled);
 
         // Grey out the options while trails are off.
@@ -109,7 +82,6 @@ private:
                 m_trails.showJoint[joint] = show;
         }
 
-        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::Spacing();
     }
@@ -171,7 +143,6 @@ private:
     }
 
     const Timeline& m_timeline;
-    ViewMode& m_viewMode;
     TrailSettings& m_trails;
     OrbitCamera& m_camera;
     std::vector<std::string> m_jointNames;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CsvGyroLoader.h"
+#include "MotionSettings.h"
 
 #include <raylib.h>
 #include <raymath.h>
@@ -12,25 +13,24 @@
 
 /*
 Turns gyro samples (rotation speed) into orientations by adding up speed * time.
-Shared by CharlesArm (skeleton) and SensorView (raw sensors), so both show the same motion.
+Kept apart from CharlesArm so the maths can be read and tested on its own.
 */
 namespace GyroIntegration
 {
-constexpr double GyroScale = 1000.0;   // raw value -> degrees per second (millidegrees per second)
 constexpr double GapSeconds = 1.0;     // a jump in time bigger than this = vest stopped sending
 constexpr double MaxSensorStep = 0.25; // never integrate over a longer time (missed samples)
-constexpr float RelaxSeconds = 5.0f;   // drift control: pull back towards the rest pose
 
-inline Vector3 DegreesPerSecond(const GyroSample& sample)
+inline Vector3 DegreesPerSecond(const GyroSample& sample, const MotionSettings& settings)
 {
-    return {static_cast<float>(sample.x / GyroScale), static_cast<float>(sample.y / GyroScale),
-            static_cast<float>(sample.z / GyroScale)};
+    const double scale = settings.rawPerDegree;
+    return {static_cast<float>(sample.x / scale), static_cast<float>(sample.y / scale),
+            static_cast<float>(sample.z / scale)};
 }
 
 
-template <typename IndexFor, typename OnSample, typename OnGap, typename OnMoment>
-void Run(const std::vector<GyroSample>& samples, std::size_t count, IndexFor indexFor, OnSample onSample, OnGap onGap,
-         OnMoment onMoment)
+template <typename IndexFor, typename OnGap, typename OnMoment>
+void Run(const std::vector<GyroSample>& samples, const MotionSettings& settings, std::size_t count, IndexFor indexFor,
+         OnGap onGap, OnMoment onMoment)
 {
     std::vector<Quaternion> orientations(count, QuaternionIdentity());
     std::vector<double> lastSampleTime(count, -1.0);
@@ -63,7 +63,6 @@ void Run(const std::vector<GyroSample>& samples, std::size_t count, IndexFor ind
             double& last = lastSampleTime[target];
             const double dt = last < 0.0 ? 0.0 : std::min(time - last, MaxSensorStep);
             last = time;
-            onSample(target, sample);
             if (dt <= 0.0)
                 continue;
 
@@ -71,7 +70,7 @@ void Run(const std::vector<GyroSample>& samples, std::size_t count, IndexFor ind
 
             // 1. Turn by (rotation speed * time). The gyro measures in its own frame,
             //    so the small turn is multiplied on the right.
-            const Vector3 omega = Vector3Scale(DegreesPerSecond(sample), DEG2RAD); // radians per second
+            const Vector3 omega = Vector3Scale(DegreesPerSecond(sample, settings), DEG2RAD); // radians per second
             const float angle = Vector3Length(omega) * static_cast<float>(dt);
             if (angle > 0.0f)
             {
@@ -80,7 +79,7 @@ void Run(const std::vector<GyroSample>& samples, std::size_t count, IndexFor ind
             }
 
             // 2. Drift control: adding up gyro values slowly drifts, so pull a little back to the rest pose.
-            const float relax = 1.0f - std::exp(-static_cast<float>(dt) / RelaxSeconds);
+            const float relax = 1.0f - std::exp(-static_cast<float>(dt) / settings.relaxSeconds);
             orientation = QuaternionSlerp(orientation, QuaternionIdentity(), relax);
         }
 
